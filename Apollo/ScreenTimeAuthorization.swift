@@ -10,8 +10,9 @@ import FamilyControls
 
 @MainActor
 enum ScreenTimeAuthorization {
-    static func requestAuthorization(for mode: ScreenTimeAuthMode = ApolloConfig.shared.authMode) async throws {
-        switch mode {
+    static func requestAuthorization(for mode: ScreenTimeAuthMode? = nil) async throws {
+        let resolvedMode = mode ?? ApolloConfig.shared.authMode
+        switch resolvedMode {
         case .individual:
             try await AuthorizationCenter.shared.requestAuthorization(for: .individual)
         case .child:

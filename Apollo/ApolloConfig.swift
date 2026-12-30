@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Security
 import UIKit
@@ -15,23 +16,25 @@ enum ApolloDeviceKind: String, CaseIterable, Identifiable {
 }
 
 enum ScreenTimeAuthMode: String, CaseIterable, Identifiable {
-    case individual = "individual"
     case child = "child"
+    case individual = "individual"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .individual: return "Individual (This Device)"
         case .child: return "Child (Family Sharing)"
+        case .individual: return "Individual (This Device)"
         }
     }
 }
 
 /// Manages server endpoint configuration and Keychain-backed credentials.
-final class ApolloConfig: @unchecked Sendable {
+@MainActor
+final class ApolloConfig: ObservableObject {
     static let shared = ApolloConfig()
 
+    static let defaultServerURL = "https://www.screentime.dad"
     static let appGroupIdentifier = "group.com.github.joeyg.apollo"
     static let spoolDirectoryName = "apollo_events"
 
@@ -44,51 +47,67 @@ final class ApolloConfig: @unchecked Sendable {
     private let deviceNameKey = "ApolloDeviceName"
     private let authModeKey = "ApolloScreenTimeAuthMode"
 
-    private init() {}
-
-    var baseURLString: String {
-        get { UserDefaults.standard.string(forKey: baseURLKey) ?? "" }
-        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: baseURLKey) }
+    @Published var baseURLString: String {
+        didSet {
+            let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed, forKey: baseURLKey)
+        }
     }
 
-    var baseURL: URL? {
-        let trimmed = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard !trimmed.isEmpty, let url = URL(string: trimmed), url.scheme != nil, url.host != nil else {
-            return nil
-        }
-        return url
-    }
-
-    var deviceId: Int? {
-        get {
-            let value = UserDefaults.standard.integer(forKey: deviceIdKey)
-            return value > 0 ? value : nil
-        }
-        set {
-            if let newValue, newValue > 0 {
-                UserDefaults.standard.set(newValue, forKey: deviceIdKey)
+    @Published var deviceId: Int? {
+        didSet {
+            if let deviceId, deviceId > 0 {
+                UserDefaults.standard.set(deviceId, forKey: deviceIdKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: deviceIdKey)
             }
         }
     }
 
-    var deviceName: String {
-        get { UserDefaults.standard.string(forKey: deviceNameKey) ?? "" }
-        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: deviceNameKey) }
+    @Published var deviceName: String {
+        didSet {
+            let trimmed = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed, forKey: deviceNameKey)
+        }
     }
 
-    var authMode: ScreenTimeAuthMode {
-        get {
-            guard let raw = UserDefaults.standard.string(forKey: authModeKey),
-                  let mode = ScreenTimeAuthMode(rawValue: raw) else {
-                return .individual
-            }
-            return mode
+    @Published var authMode: ScreenTimeAuthMode {
+        didSet {
+            UserDefaults.standard.set(authMode.rawValue, forKey: authModeKey)
         }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: authModeKey)
+    }
+
+    @Published private(set) var hasDeviceToken: Bool = false
+
+    private init() {
+        let storedURL = UserDefaults.standard.string(forKey: baseURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.baseURLString = (storedURL?.isEmpty == false) ? storedURL! : Self.defaultServerURL
+
+        let storedId = UserDefaults.standard.integer(forKey: deviceIdKey)
+        self.deviceId = storedId > 0 ? storedId : nil
+
+        self.deviceName = UserDefaults.standard.string(forKey: deviceNameKey) ?? ""
+
+        if let raw = UserDefaults.standard.string(forKey: authModeKey),
+           let mode = ScreenTimeAuthMode(rawValue: raw) {
+            self.authMode = mode
+        } else {
+            self.authMode = .child
         }
+
+        self.hasDeviceToken = readKeychain(account: tokenAccount) != nil
+    }
+
+    var baseURL: URL? {
+        let trimmed = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              url.host != nil else {
+            return nil
+        }
+        return url
     }
 
     var deviceToken: String? {
@@ -96,18 +115,19 @@ final class ApolloConfig: @unchecked Sendable {
         set {
             if let newValue, !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 saveKeychain(newValue.trimmingCharacters(in: .whitespacesAndNewlines), account: tokenAccount)
+                hasDeviceToken = true
             } else {
                 deleteKeychain(account: tokenAccount)
+                hasDeviceToken = false
             }
         }
     }
 
     var isConfiguredForSync: Bool {
-        baseURL != nil && deviceToken != nil
+        baseURL != nil && hasDeviceToken
     }
 
     /// Stable per-device identifier persisted in Keychain so it survives app reinstalls.
-    @MainActor
     func stablePlatformDeviceId() -> String {
         if let existing = readKeychain(account: platformIdAccount), !existing.isEmpty {
             return existing

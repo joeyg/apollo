@@ -18,16 +18,16 @@ enum ApolloAPIError: LocalizedError {
             return "Server returned HTTP \(code): \(message)"
         case let .deviceAlreadyExists(existingId):
             if let existingId {
-                return "This device is already registered (ID \(existingId)). Mint a device token in ApolloWeb and enter it manually."
+                return "This device is already registered (ID \(existingId)). Mint a device token in ApolloWeb and enter it below."
             }
-            return "This device is already registered. Mint a device token in ApolloWeb and enter it manually."
+            return "This device is already registered. Mint a device token in ApolloWeb and enter it below."
         case .invalidResponse:
             return "Unexpected response from server."
         }
     }
 }
 
-struct UsageEventPayload: Encodable {
+struct UsageEventPayload: Encodable, Equatable {
     let day: String
     let timestamp: String
     let segmentKey: String
@@ -45,16 +45,50 @@ struct UsageUploadResult: Decodable {
     let accepted: Int
 }
 
+/// Preserves `Authorization` across HTTPS apex <-> www redirects (e.g. screentime.dad -> www.screentime.dad),
+/// which URLSession otherwise strips by default.
+private final class SameApexRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        if let originalRequest = task.originalRequest,
+           let auth = originalRequest.value(forHTTPHeaderField: "Authorization"),
+           let oldURL = originalRequest.url,
+           let newURL = request.url,
+           oldURL.scheme?.lowercased() == "https",
+           newURL.scheme?.lowercased() == "https",
+           let oldHost = oldURL.host?.lowercased(),
+           let newHost = newURL.host?.lowercased(),
+           Self.isSameApex(oldHost, newHost) {
+            redirected.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(redirected)
+    }
+
+    private static func isSameApex(_ a: String, _ b: String) -> Bool {
+        let stripWWW: (String) -> String = { host in
+            host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        return stripWWW(a) == stripWWW(b)
+    }
+}
+
 final class ApolloAPIClient: @unchecked Sendable {
     static let shared = ApolloAPIClient()
 
     private let session: URLSession
+    private let redirectDelegate = SameApexRedirectDelegate()
 
     private init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
     }
 
     /// Registers this iOS device with `POST /api/devices` using a pairing key (`DEVICE_API_KEY` or `ADMIN_API_KEY`)

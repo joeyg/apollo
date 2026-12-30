@@ -12,13 +12,76 @@ struct LogItem: Identifiable, Equatable, Codable {
     var synced: Bool
 }
 
-private struct SpoolEventFile: Codable {
+struct SpoolEventFile: Codable, Equatable {
     let id: String
     let timestamp: String
     let day: String
     let segmentKey: String
     let event: String
     let minutesUsed: Int
+}
+
+enum UsageEventHelpers {
+    /// Parses cumulative minutes from threshold event names like "twoMinute_24" or "minute_01_15".
+    static func parseMinutes(from eventName: String) -> Int {
+        if eventName.hasPrefix("twoMinute_"),
+           let value = Int(eventName.dropFirst("twoMinute_".count)) {
+            return max(0, value)
+        }
+        if eventName.hasPrefix("minute_") {
+            let parts = eventName.split(separator: "_")
+            if parts.count == 3, let hours = Int(parts[1]), let minutes = Int(parts[2]) {
+                return max(0, hours * 60 + minutes)
+            }
+        }
+        let digits = eventName.filter(\.isNumber)
+        return max(0, Int(digits) ?? 0)
+    }
+
+    /// Collapses multiple threshold events within the same `(day, segmentKey)` to their max `minutesUsed`.
+    static func collapseSpoolEvents(_ events: [SpoolEventFile]) -> [UsageEventPayload] {
+        var collapsed: [String: UsageEventPayload] = [:]
+        for file in events {
+            let key = "\(file.day)::\(file.segmentKey)"
+            if let existing = collapsed[key] {
+                if file.minutesUsed >= existing.minutesUsed {
+                    collapsed[key] = UsageEventPayload(
+                        day: file.day,
+                        timestamp: file.timestamp,
+                        segmentKey: file.segmentKey,
+                        minutesUsed: file.minutesUsed,
+                        mode: "max"
+                    )
+                }
+            } else {
+                collapsed[key] = UsageEventPayload(
+                    day: file.day,
+                    timestamp: file.timestamp,
+                    segmentKey: file.segmentKey,
+                    minutesUsed: file.minutesUsed,
+                    mode: "max"
+                )
+            }
+        }
+        return collapsed.values.sorted {
+            if $0.day != $1.day { return $0.day < $1.day }
+            return $0.segmentKey < $1.segmentKey
+        }
+    }
+
+    /// Sums the maximum minutes per `segmentKey` for a given `day` (`yyyy-MM-dd`).
+    static func totalMinutes(forDay day: String, in items: [LogItem]) -> Int {
+        var maxBySegment: [String: Int] = [:]
+        for item in items where item.day == day {
+            maxBySegment[item.segmentKey] = max(maxBySegment[item.segmentKey] ?? 0, item.minutesUsed)
+        }
+        return min(1440, maxBySegment.values.reduce(0, +))
+    }
+
+    static func localDayString(for date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
 }
 
 @MainActor
@@ -32,6 +95,7 @@ final class LogStore: ObservableObject {
     private let historyFileName = "apollo_history.json"
     private let lastSyncDateKey = "ApolloLastSyncDate"
     private let maxHistoryItems = 500
+    private let uploadChunkSize = 200
 
     private static let isoWithFractional: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -43,6 +107,7 @@ final class LogStore: ObservableObject {
 
     @Published private(set) var items: [LogItem] = []
     @Published private(set) var pendingCount: Int = 0
+    @Published private(set) var todayMinutes: Int = 0
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncDate: Date? = nil
     @Published private(set) var lastSyncError: String? = nil
@@ -116,9 +181,13 @@ final class LogStore: ObservableObject {
 
         saveHistory(history)
         self.items = history
+        self.todayMinutes = UsageEventHelpers.totalMinutes(
+            forDay: UsageEventHelpers.localDayString(for: Date()),
+            in: history
+        )
     }
 
-    /// Uploads all pending App Group spool events to ApolloWeb in a single collapsed batch,
+    /// Uploads all pending App Group spool events to ApolloWeb in chunked collapsed batches,
     /// deleting only the specific spool files whose upload succeeded.
     @discardableResult
     func syncPendingEvents() async -> Bool {
@@ -143,41 +212,23 @@ final class LogStore: ObservableObject {
         lastSyncError = nil
         defer { isSyncing = false }
 
-        // Collapse multiple thresholds in the same (day, segmentKey) to their maximum minutesUsed
-        var collapsed: [String: UsageEventPayload] = [:]
-        for (_, file) in pendingFiles {
-            let key = "\(file.day)::\(file.segmentKey)"
-            if let existing = collapsed[key] {
-                if file.minutesUsed >= existing.minutesUsed {
-                    collapsed[key] = UsageEventPayload(
-                        day: file.day,
-                        timestamp: file.timestamp,
-                        segmentKey: file.segmentKey,
-                        minutesUsed: file.minutesUsed,
-                        mode: "max"
-                    )
-                }
-            } else {
-                collapsed[key] = UsageEventPayload(
-                    day: file.day,
-                    timestamp: file.timestamp,
-                    segmentKey: file.segmentKey,
-                    minutesUsed: file.minutesUsed,
-                    mode: "max"
-                )
-            }
-        }
-
-        let batch = Array(collapsed.values)
+        let batch = UsageEventHelpers.collapseSpoolEvents(pendingFiles.map(\.1))
         guard !batch.isEmpty else { return true }
 
         do {
-            _ = try await ApolloAPIClient.shared.uploadUsageEvents(
-                baseURL: baseURL,
-                deviceToken: deviceToken,
-                deviceId: ApolloConfig.shared.deviceId,
-                events: batch
-            )
+            for start in stride(from: 0, to: batch.count, by: uploadChunkSize) {
+                let end = min(start + uploadChunkSize, batch.count)
+                let slice = Array(batch[start..<end])
+                let result = try await ApolloAPIClient.shared.uploadUsageEvents(
+                    baseURL: baseURL,
+                    deviceToken: deviceToken,
+                    deviceId: ApolloConfig.shared.deviceId,
+                    events: slice
+                )
+                if ApolloConfig.shared.deviceId == nil {
+                    ApolloConfig.shared.deviceId = result.deviceId
+                }
+            }
 
             // Only delete the exact files we just uploaded — any new files written
             // concurrently by the extension remain untouched for the next sync.
@@ -197,6 +248,10 @@ final class LogStore: ObservableObject {
             saveHistory(history)
             self.items = history
             self.pendingCount = readPendingSpoolFiles().count
+            self.todayMinutes = UsageEventHelpers.totalMinutes(
+                forDay: UsageEventHelpers.localDayString(for: Date()),
+                in: history
+            )
             return true
         } catch {
             lastSyncError = error.localizedDescription
@@ -233,6 +288,7 @@ final class LogStore: ObservableObject {
             defaults.removeObject(forKey: legacyConsolidatedLogsKey)
         }
         self.items = []
+        self.todayMinutes = 0
         load()
     }
 
@@ -302,10 +358,10 @@ final class LogStore: ObservableObject {
             let payload = SpoolEventFile(
                 id: id,
                 timestamp: Self.isoWithFractional.string(from: date),
-                day: Self.localDayString(for: date),
+                day: UsageEventHelpers.localDayString(for: date),
                 segmentKey: activityName,
                 event: eventName,
-                minutesUsed: Self.parseMinutes(from: eventName)
+                minutesUsed: UsageEventHelpers.parseMinutes(from: eventName)
             )
             if let data = try? encoder.encode(payload) {
                 let epochMs = Int64(date.timeIntervalSince1970 * 1000)
@@ -319,19 +375,5 @@ final class LogStore: ObservableObject {
 
     private static func parseISO(_ value: String) -> Date? {
         isoWithFractional.date(from: value) ?? isoBasic.date(from: value)
-    }
-
-    private static func localDayString(for date: Date) -> String {
-        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
-    }
-
-    private static func parseMinutes(from eventName: String) -> Int {
-        if eventName.hasPrefix("twoMinute_"),
-           let value = Int(eventName.dropFirst("twoMinute_".count)) {
-            return max(0, value)
-        }
-        let digits = eventName.filter(\.isNumber)
-        return max(0, Int(digits) ?? 0)
     }
 }

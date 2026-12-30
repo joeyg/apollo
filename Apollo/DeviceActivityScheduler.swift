@@ -15,10 +15,15 @@ enum ApolloActivityNames {
 }
 
 enum DeviceActivityScheduler {
-    private static let monitoringActiveKey = "ApolloMonitoringActive"
+    /// Ground-truth count of active `DeviceActivityName` schedules currently registered with iOS.
+    static var activeActivityCount: Int {
+        DeviceActivityCenter().activities.count
+    }
 
+    /// Ground-truth check against iOS `DeviceActivityCenter` rather than a local flag.
     static var isMonitoringEnabled: Bool {
-        UserDefaults.standard.bool(forKey: monitoringActiveKey)
+        let active = Set(DeviceActivityCenter().activities)
+        return ApolloActivityNames.twoHourSegments.contains(where: { active.contains($0) })
     }
 
     /// Starts 12 repeating two-hour schedules covering the full 24-hour day,
@@ -39,23 +44,22 @@ enum DeviceActivityScheduler {
                 repeats: true
             )
 
-            // 59 events (2, 4, 6, ..., 118 minutes) — skips 0 so idle windows don't fire
+            // 59 events (2, 4, 6, ..., 118 minutes) — skips 0 so idle windows don't fire,
+            // and normalizes hour/minute components for thresholds >= 60 minutes.
             var eventsToMonitor: [DeviceActivityEvent.Name: DeviceActivityEvent] = [:]
             for step in 1..<60 {
                 let offsetMinutes = step * 2
                 let eventName = DeviceActivityEvent.Name(String(format: "twoMinute_%02d", offsetMinutes))
-                let event = DeviceActivityEvent(threshold: DateComponents(minute: offsetMinutes))
+                let threshold = DateComponents(hour: offsetMinutes / 60, minute: offsetMinutes % 60)
+                let event = DeviceActivityEvent(threshold: threshold)
                 eventsToMonitor[eventName] = event
             }
 
             try center.startMonitoring(activityName, during: schedule, events: eventsToMonitor)
         }
-
-        UserDefaults.standard.set(true, forKey: monitoringActiveKey)
     }
 
     static func stopFullDayMonitoring() {
         DeviceActivityCenter().stopMonitoring(ApolloActivityNames.allKnown)
-        UserDefaults.standard.set(false, forKey: monitoringActiveKey)
     }
 }

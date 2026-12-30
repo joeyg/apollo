@@ -5,17 +5,19 @@
 //  Created by Joe Gasiorek on 9/15/25.
 //
 
+import Foundation
 import SwiftUI
 import FamilyControls
 import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var logStore: LogStore
+    @ObservedObject private var config = ApolloConfig.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var isRequestingAuth = false
     @State private var authStatus: AuthorizationStatus = AuthorizationCenter.shared.authorizationStatus
-    @State private var authMode: ScreenTimeAuthMode = ApolloConfig.shared.authMode
+    @State private var activeScheduleCount: Int = DeviceActivityScheduler.activeActivityCount
     @State private var monitoringEnabled: Bool = DeviceActivityScheduler.isMonitoringEnabled
     @State private var statusBanner: String? = nil
     @State private var showingSetupSheet = false
@@ -28,29 +30,36 @@ struct ContentView: View {
                         Label("Screen Time", systemImage: authStatusIcon)
                         Spacer()
                         Text(authStatusText)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(authStatus == .approved ? .green : .secondary)
                     }
 
                     HStack {
                         Label("Monitoring", systemImage: monitoringEnabled ? "clock.badge.checkmark" : "clock.badge.xmark")
                         Spacer()
-                        Text(monitoringEnabled ? "Active (24h repeating)" : "Stopped")
+                        Text(monitoringEnabled ? "Active (\(activeScheduleCount) windows)" : "Stopped")
                             .foregroundStyle(monitoringEnabled ? .green : .secondary)
                     }
 
                     HStack {
-                        Label("ApolloWeb Sync", systemImage: ApolloConfig.shared.isConfiguredForSync ? "icloud.and.arrow.up" : "icloud.slash")
+                        Label("ApolloWeb Sync", systemImage: config.isConfiguredForSync ? "icloud.and.arrow.up" : "icloud.slash")
                         Spacer()
-                        if let deviceId = ApolloConfig.shared.deviceId, ApolloConfig.shared.isConfiguredForSync {
+                        if let deviceId = config.deviceId, config.isConfiguredForSync {
                             Text("Device #\(deviceId)")
                                 .foregroundStyle(.green)
-                        } else if ApolloConfig.shared.isConfiguredForSync {
+                        } else if config.isConfiguredForSync {
                             Text("Connected")
                                 .foregroundStyle(.green)
                         } else {
                             Text("Not paired")
                                 .foregroundStyle(.orange)
                         }
+                    }
+
+                    HStack {
+                        Label("Recorded Today", systemImage: "hourglass")
+                        Spacer()
+                        Text(Self.formatDuration(logStore.todayMinutes))
+                            .foregroundStyle(.secondary)
                     }
 
                     HStack {
@@ -87,13 +96,10 @@ struct ContentView: View {
                 }
 
                 Section("Controls") {
-                    Picker("Auth Mode", selection: $authMode) {
+                    Picker("Auth Mode", selection: $config.authMode) {
                         ForEach(ScreenTimeAuthMode.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
-                    }
-                    .onChange(of: authMode) { _, newValue in
-                        ApolloConfig.shared.authMode = newValue
                     }
 
                     Button {
@@ -101,12 +107,12 @@ struct ContentView: View {
                         statusBanner = nil
                         Task {
                             do {
-                                try await ScreenTimeAuthorization.requestAuthorization(for: authMode)
-                                statusBanner = "Screen Time authorization updated."
+                                try await ScreenTimeAuthorization.requestAuthorization(for: config.authMode)
+                                statusBanner = "Screen Time authorization approved."
                             } catch {
                                 statusBanner = "Authorization failed: \(error.localizedDescription)"
                             }
-                            authStatus = ScreenTimeAuthorization.authorizationStatus
+                            refreshSystemState()
                             isRequestingAuth = false
                         }
                     } label: {
@@ -120,13 +126,13 @@ struct ContentView: View {
                     Button {
                         if monitoringEnabled {
                             DeviceActivityScheduler.stopFullDayMonitoring()
-                            monitoringEnabled = false
+                            refreshSystemState()
                             statusBanner = "Stopped monitoring."
                         } else {
                             do {
                                 try DeviceActivityScheduler.startFullDayMonitoring()
-                                monitoringEnabled = true
-                                statusBanner = "Started repeating 24-hour monitoring."
+                                refreshSystemState()
+                                statusBanner = "Started repeating 24-hour monitoring (12 two-hour windows)."
                             } catch {
                                 statusBanner = "Failed to start monitoring: \(error.localizedDescription)"
                             }
@@ -194,19 +200,23 @@ struct ContentView: View {
             }
             .navigationTitle("Apollo")
             .task {
-                authStatus = ScreenTimeAuthorization.authorizationStatus
+                refreshSystemState()
                 logStore.startAutoRefresh()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .active:
-                    authStatus = ScreenTimeAuthorization.authorizationStatus
+                    refreshSystemState()
                     logStore.startAutoRefresh()
+                case .background:
+                    logStore.stopAutoRefresh()
+                    BackgroundTaskManager.shared.scheduleAppRefresh()
                 default:
                     logStore.stopAutoRefresh()
                 }
             }
             .refreshable {
+                refreshSystemState()
                 logStore.load()
                 await logStore.syncPendingEvents()
             }
@@ -236,6 +246,12 @@ struct ContentView: View {
         }
     }
 
+    private func refreshSystemState() {
+        authStatus = ScreenTimeAuthorization.authorizationStatus
+        activeScheduleCount = DeviceActivityScheduler.activeActivityCount
+        monitoringEnabled = DeviceActivityScheduler.isMonitoringEnabled
+    }
+
     private var authStatusIcon: String {
         switch authStatus {
         case .approved: return "checkmark.seal.fill"
@@ -252,11 +268,21 @@ struct ContentView: View {
         @unknown default: return "Unknown"
         }
     }
+
+    private static func formatDuration(_ minutes: Int) -> String {
+        let safe = max(0, minutes)
+        let h = safe / 60
+        let m = safe % 60
+        if h == 0 { return "\(m)m" }
+        if m == 0 { return "\(h)h" }
+        return "\(h)h \(m)m"
+    }
 }
 
 private struct ServerSetupView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var logStore: LogStore
+    @ObservedObject private var config = ApolloConfig.shared
 
     @State private var baseURL: String = ApolloConfig.shared.baseURLString
     @State private var deviceName: String = ApolloConfig.shared.deviceName.isEmpty
@@ -276,13 +302,30 @@ private struct ServerSetupView: View {
         NavigationStack {
             Form {
                 Section("ApolloWeb Server") {
-                    TextField("https://your-apollo-web.vercel.app", text: $baseURL)
+                    TextField(ApolloConfig.defaultServerURL, text: $baseURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
 
-                Section("Auto-Register & Pair Device") {
+                Section {
+                    TextField("Device ID (optional with apl_ token)", text: $manualDeviceId)
+                        .keyboardType(.numberPad)
+                    SecureField("Device Token (apl_...)", text: $manualToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button("Save Device Token") {
+                        saveManualCredentials()
+                    }
+                    .disabled(baseURL.trimmingCharacters(in: .whitespaces).isEmpty || manualToken.trimmingCharacters(in: .whitespaces).isEmpty)
+                } header: {
+                    Text("Recommended: Pair with Device Token")
+                } footer: {
+                    Text("Add this iPad in screentime.dad → Profiles & Devices → Add Device & Mint Token, then paste the apl_... token here.")
+                }
+
+                Section {
                     TextField("Device Name", text: $deviceName)
                     Picker("Device Type", selection: $deviceKind) {
                         ForEach(ApolloDeviceKind.allCases) { kind in
@@ -299,29 +342,18 @@ private struct ServerSetupView: View {
                         if isWorking {
                             ProgressView()
                         } else {
-                            Text("Register Device & Mint Token")
+                            Text("Auto-Register & Mint Token")
                         }
                     }
                     .disabled(isWorking || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || pairingKey.isEmpty || deviceName.trimmingCharacters(in: .whitespaces).isEmpty)
+                } header: {
+                    Text("Or Auto-Register with Pairing Key")
                 }
 
-                Section("Or Enter Existing Device Token") {
-                    TextField("Device ID (optional with apl_ token)", text: $manualDeviceId)
-                        .keyboardType(.numberPad)
-                    SecureField("Device Token (apl_...)", text: $manualToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button("Save Manual Credentials") {
-                        saveManualCredentials()
-                    }
-                    .disabled(baseURL.trimmingCharacters(in: .whitespaces).isEmpty || manualToken.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                if ApolloConfig.shared.isConfiguredForSync {
+                if config.isConfiguredForSync {
                     Section {
                         Button("Unpair This Device", role: .destructive) {
-                            ApolloConfig.shared.clearPairing()
+                            config.clearPairing()
                             feedbackMessage = "Cleared stored pairing credentials."
                             isError = false
                         }
@@ -346,8 +378,8 @@ private struct ServerSetupView: View {
     }
 
     private func registerAndPair() async {
-        ApolloConfig.shared.baseURLString = baseURL
-        guard let url = ApolloConfig.shared.baseURL else {
+        config.baseURLString = baseURL
+        guard let url = config.baseURL else {
             feedbackMessage = "Enter a valid http(s) server URL."
             isError = true
             return
@@ -359,7 +391,7 @@ private struct ServerSetupView: View {
         defer { isWorking = false }
 
         do {
-            let platformId = ApolloConfig.shared.stablePlatformDeviceId()
+            let platformId = config.stablePlatformDeviceId()
             let result = try await ApolloAPIClient.shared.registerDevice(
                 baseURL: url,
                 pairingKey: pairingKey.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -370,9 +402,9 @@ private struct ServerSetupView: View {
                 systemVersion: UIDevice.current.systemVersion
             )
 
-            ApolloConfig.shared.deviceId = result.deviceId
-            ApolloConfig.shared.deviceName = deviceName
-            ApolloConfig.shared.deviceToken = result.deviceToken
+            config.deviceId = result.deviceId
+            config.deviceName = deviceName
+            config.deviceToken = result.deviceToken
             pairingKey = ""
             manualDeviceId = String(result.deviceId)
             feedbackMessage = "Paired as Device #\(result.deviceId)."
@@ -386,18 +418,22 @@ private struct ServerSetupView: View {
     }
 
     private func saveManualCredentials() {
-        ApolloConfig.shared.baseURLString = baseURL
-        guard ApolloConfig.shared.baseURL != nil else {
+        config.baseURLString = baseURL
+        guard config.baseURL != nil else {
             feedbackMessage = "Enter a valid http(s) server URL."
             isError = true
             return
         }
-        ApolloConfig.shared.deviceId = Int(manualDeviceId.trimmingCharacters(in: .whitespacesAndNewlines))
-        ApolloConfig.shared.deviceName = deviceName
-        ApolloConfig.shared.deviceToken = manualToken
+        config.deviceId = Int(manualDeviceId.trimmingCharacters(in: .whitespacesAndNewlines))
+        config.deviceName = deviceName
+        config.deviceToken = manualToken
         manualToken = ""
         feedbackMessage = "Saved server URL and device token."
         isError = false
+
+        Task {
+            await logStore.syncPendingEvents()
+        }
     }
 }
 

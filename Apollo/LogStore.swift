@@ -2,95 +2,205 @@ import Foundation
 import UIKit
 import Combine
 
-struct LogItem: Identifiable, Equatable {
-    let id = UUID()
+struct LogItem: Identifiable, Equatable, Codable {
+    let id: String
     let timestamp: Date
+    let day: String
+    let segmentKey: String
     let event: String
-    let activity: String
+    let minutesUsed: Int
+    var synced: Bool
 }
 
-final class LogStore: ObservableObject {
-    // Update to your real App Group identifier
-    private let appGroupIdentifier = "group.com.github.joeyg.apollo"
-    private let eventLogsKey = "DeviceActivityEventLogs"
-    private let consolidatedLogsKey = "ConsolidatedDeviceActivityEventLogs"
+private struct SpoolEventFile: Codable {
+    let id: String
+    let timestamp: String
+    let day: String
+    let segmentKey: String
+    let event: String
+    let minutesUsed: Int
+}
 
-    private static let iso = ISO8601DateFormatter()
+@MainActor
+final class LogStore: ObservableObject {
+    static let shared = LogStore()
+
+    private let appGroupIdentifier = ApolloConfig.appGroupIdentifier
+    private let spoolDirectoryName = ApolloConfig.spoolDirectoryName
+    private let legacyEventLogsKey = "DeviceActivityEventLogs"
+    private let legacyConsolidatedLogsKey = "ConsolidatedDeviceActivityEventLogs"
+    private let historyFileName = "apollo_history.json"
+    private let lastSyncDateKey = "ApolloLastSyncDate"
+    private let maxHistoryItems = 500
+
+    private static let isoWithFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    private static let isoBasic = ISO8601DateFormatter()
 
     @Published private(set) var items: [LogItem] = []
+    @Published private(set) var pendingCount: Int = 0
+    @Published private(set) var isSyncing: Bool = false
+    @Published private(set) var lastSyncDate: Date? = nil
+    @Published private(set) var lastSyncError: String? = nil
 
     private var refreshTask: Task<Void, Never>? = nil
 
     init() {
+        if let savedTs = UserDefaults.standard.object(forKey: lastSyncDateKey) as? Date {
+            self.lastSyncDate = savedTs
+        }
         load()
-        // Observe app entering foreground to refresh, if available on main app side
-        NotificationCenter.default.addObserver(self, selector: #selector(loadOnForeground), name: UIScene.willEnterForegroundNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIScene.willEnterForegroundNotification,
+            object: nil
+        )
     }
 
-    @objc private func loadOnForeground() {
+    @objc private func handleWillEnterForeground() {
         load()
+        Task {
+            await syncPendingEvents()
+        }
     }
 
+    private func containerURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+    }
+
+    private func spoolDirectoryURL() -> URL? {
+        containerURL()?.appendingPathComponent(spoolDirectoryName, isDirectory: true)
+    }
+
+    private func historyFileURL() -> URL? {
+        containerURL()?.appendingPathComponent(historyFileName)
+    }
+
+    /// Reads pending atomic spool files from the App Group container, migrates any legacy
+    /// UserDefaults logs into the spool, and refreshes the displayed history.
     func load() {
-        guard let defaults = UserDefaults(suiteName: appGroupIdentifier) else {
-            self.items = []
-            return
+        migrateLegacyUserDefaultsToSpool()
+
+        let pendingFiles = readPendingSpoolFiles()
+        pendingCount = pendingFiles.count
+
+        var history = readHistory()
+        let existingIds = Set(history.map(\.id))
+
+        for (_, payload) in pendingFiles {
+            if !existingIds.contains(payload.id),
+               let date = Self.parseISO(payload.timestamp) {
+                history.append(
+                    LogItem(
+                        id: payload.id,
+                        timestamp: date,
+                        day: payload.day,
+                        segmentKey: payload.segmentKey,
+                        event: payload.event,
+                        minutesUsed: payload.minutesUsed,
+                        synced: false
+                    )
+                )
+            }
         }
 
-        // Read incoming logs from eventLogsKey supporting both string array and dictionary array
-        var incomingItems: [LogItem] = []
-        if let incomingLines = defaults.array(forKey: eventLogsKey) as? [String] {
-            incomingItems = parseLines(incomingLines)
-        } else if let incomingDicts = defaults.array(forKey: eventLogsKey) as? [[String: Any]] {
-            incomingItems = parseDicts(incomingDicts)
+        history.sort(by: { $0.timestamp > $1.timestamp })
+        if history.count > maxHistoryItems {
+            history = Array(history.prefix(maxHistoryItems))
         }
 
-        // Read existing consolidated logs from consolidatedLogsKey supporting both string array and dictionary array
-        var existingItems: [LogItem] = []
-        if let existingLines = defaults.array(forKey: consolidatedLogsKey) as? [String] {
-            existingItems = parseLines(existingLines)
-        } else if let existingDicts = defaults.array(forKey: consolidatedLogsKey) as? [[String: Any]] {
-            existingItems = parseDicts(existingDicts)
-        }
-
-        // Merge existing + incoming
-        let mergedItems = existingItems + incomingItems
-
-        // Persist mergedItems as compact string array and clear incoming key
-        let compactStrings = mergedItems.map { item in
-            "\(Self.iso.string(from: item.timestamp))|\(item.event)|\(item.activity)"
-        }
-        defaults.set(compactStrings, forKey: consolidatedLogsKey)
-        if !incomingItems.isEmpty {
-            defaults.removeObject(forKey: eventLogsKey)
-        }
-
-        // Sort newest first
-        self.items = mergedItems.sorted(by: { $0.timestamp > $1.timestamp })
+        saveHistory(history)
+        self.items = history
     }
 
-    private func parseLines(_ lines: [String]) -> [LogItem] {
-        lines.compactMap { line in
-            let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-            guard parts.count == 3,
-                  let date = Self.iso.date(from: String(parts[0])) else {
-                return nil
-            }
-            let event = String(parts[1])
-            let activity = String(parts[2])
-            return LogItem(timestamp: date, event: event, activity: activity)
-        }
-    }
+    /// Uploads all pending App Group spool events to ApolloWeb in a single collapsed batch,
+    /// deleting only the specific spool files whose upload succeeded.
+    @discardableResult
+    func syncPendingEvents() async -> Bool {
+        guard !isSyncing else { return false }
 
-    private func parseDicts(_ dicts: [[String: Any]]) -> [LogItem] {
-        dicts.compactMap { dict in
-            guard let ts = dict["timestamp"] as? String,
-                  let date = Self.iso.date(from: ts),
-                  let event = dict["event"] as? String,
-                  let activity = dict["activity"] as? String else {
-                return nil
+        load()
+        let pendingFiles = readPendingSpoolFiles()
+        pendingCount = pendingFiles.count
+
+        guard !pendingFiles.isEmpty else {
+            lastSyncError = nil
+            return true
+        }
+
+        guard let baseURL = ApolloConfig.shared.baseURL,
+              let deviceToken = ApolloConfig.shared.deviceToken else {
+            lastSyncError = "Pair this device with ApolloWeb to enable syncing."
+            return false
+        }
+
+        isSyncing = true
+        lastSyncError = nil
+        defer { isSyncing = false }
+
+        // Collapse multiple thresholds in the same (day, segmentKey) to their maximum minutesUsed
+        var collapsed: [String: UsageEventPayload] = [:]
+        for (_, file) in pendingFiles {
+            let key = "\(file.day)::\(file.segmentKey)"
+            if let existing = collapsed[key] {
+                if file.minutesUsed >= existing.minutesUsed {
+                    collapsed[key] = UsageEventPayload(
+                        day: file.day,
+                        timestamp: file.timestamp,
+                        segmentKey: file.segmentKey,
+                        minutesUsed: file.minutesUsed,
+                        mode: "max"
+                    )
+                }
+            } else {
+                collapsed[key] = UsageEventPayload(
+                    day: file.day,
+                    timestamp: file.timestamp,
+                    segmentKey: file.segmentKey,
+                    minutesUsed: file.minutesUsed,
+                    mode: "max"
+                )
             }
-            return LogItem(timestamp: date, event: event, activity: activity)
+        }
+
+        let batch = Array(collapsed.values)
+        guard !batch.isEmpty else { return true }
+
+        do {
+            _ = try await ApolloAPIClient.shared.uploadUsageEvents(
+                baseURL: baseURL,
+                deviceToken: deviceToken,
+                deviceId: ApolloConfig.shared.deviceId,
+                events: batch
+            )
+
+            // Only delete the exact files we just uploaded — any new files written
+            // concurrently by the extension remain untouched for the next sync.
+            let uploadedIds = Set(pendingFiles.map { $0.1.id })
+            for (fileURL, _) in pendingFiles {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+
+            let now = Date()
+            lastSyncDate = now
+            UserDefaults.standard.set(now, forKey: lastSyncDateKey)
+
+            var history = readHistory()
+            for index in history.indices where uploadedIds.contains(history[index].id) {
+                history[index].synced = true
+            }
+            saveHistory(history)
+            self.items = history
+            self.pendingCount = readPendingSpoolFiles().count
+            return true
+        } catch {
+            lastSyncError = error.localizedDescription
+            return false
         }
     }
 
@@ -98,7 +208,8 @@ final class LogStore: ObservableObject {
         stopAutoRefresh()
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                await MainActor.run { self?.load() }
+                self?.load()
+                await self?.syncPendingEvents()
                 do {
                     try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 } catch {
@@ -112,18 +223,115 @@ final class LogStore: ObservableObject {
         refreshTask?.cancel()
         refreshTask = nil
     }
-    
-    public func clear() {
-        guard let defaults = UserDefaults(suiteName: appGroupIdentifier) else {
-            self.items = []
+
+    func clearHistory() {
+        if let historyURL = historyFileURL() {
+            try? FileManager.default.removeItem(at: historyURL)
+        }
+        if let defaults = UserDefaults(suiteName: appGroupIdentifier) {
+            defaults.removeObject(forKey: legacyEventLogsKey)
+            defaults.removeObject(forKey: legacyConsolidatedLogsKey)
+        }
+        self.items = []
+        load()
+    }
+
+    // MARK: - Spool & History Persistence
+
+    private func readPendingSpoolFiles() -> [(URL, SpoolEventFile)] {
+        guard let spoolDir = spoolDirectoryURL(),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                at: spoolDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+
+        let decoder = JSONDecoder()
+        var results: [(URL, SpoolEventFile)] = []
+        for url in urls where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? decoder.decode(SpoolEventFile.self, from: data) else {
+                continue
+            }
+            results.append((url, decoded))
+        }
+        return results
+    }
+
+    private func readHistory() -> [LogItem] {
+        guard let url = historyFileURL(),
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([LogItem].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func saveHistory(_ history: [LogItem]) {
+        guard let url = historyFileURL(),
+              let data = try? JSONEncoder().encode(history) else {
             return
         }
-        
-        defaults.removeObject(forKey: eventLogsKey)
-        defaults.removeObject(forKey: consolidatedLogsKey)
-        
-        DispatchQueue.main.async {
-            self.items = []
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// One-time migration for any events previously written to App Group UserDefaults.
+    private func migrateLegacyUserDefaultsToSpool() {
+        guard let defaults = UserDefaults(suiteName: appGroupIdentifier),
+              let spoolDir = spoolDirectoryURL() else {
+            return
         }
+
+        let legacyLines = (defaults.array(forKey: legacyEventLogsKey) as? [String]) ?? []
+        guard !legacyLines.isEmpty else { return }
+
+        try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+
+        for line in legacyLines {
+            let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                  let date = Self.parseISO(String(parts[0])) else {
+                continue
+            }
+            let eventName = String(parts[1])
+            let activityName = String(parts[2])
+            let id = UUID().uuidString
+            let payload = SpoolEventFile(
+                id: id,
+                timestamp: Self.isoWithFractional.string(from: date),
+                day: Self.localDayString(for: date),
+                segmentKey: activityName,
+                event: eventName,
+                minutesUsed: Self.parseMinutes(from: eventName)
+            )
+            if let data = try? encoder.encode(payload) {
+                let epochMs = Int64(date.timeIntervalSince1970 * 1000)
+                let fileURL = spoolDir.appendingPathComponent("\(epochMs)-\(id).json")
+                try? data.write(to: fileURL, options: .atomic)
+            }
+        }
+
+        defaults.removeObject(forKey: legacyEventLogsKey)
+    }
+
+    private static func parseISO(_ value: String) -> Date? {
+        isoWithFractional.date(from: value) ?? isoBasic.date(from: value)
+    }
+
+    private static func localDayString(for date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    private static func parseMinutes(from eventName: String) -> Int {
+        if eventName.hasPrefix("twoMinute_"),
+           let value = Int(eventName.dropFirst("twoMinute_".count)) {
+            return max(0, value)
+        }
+        let digits = eventName.filter(\.isNumber)
+        return max(0, Int(digits) ?? 0)
     }
 }

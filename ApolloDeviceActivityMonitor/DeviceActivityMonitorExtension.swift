@@ -8,61 +8,104 @@
 import DeviceActivity
 import Foundation
 
-// Optionally override any of the functions below.
-// Make sure that your class name matches the NSExtensionPrincipalClass in your Info.plist.
+private struct SpoolEventPayload: Codable {
+    let id: String
+    let timestamp: String
+    let day: String
+    let segmentKey: String
+    let event: String
+    let minutesUsed: Int
+}
+
+// Make sure your class name matches NSExtensionPrincipalClass in Info.plist.
 class DeviceActivityMonitorExtension: DeviceActivityMonitor {
-    private static let isoFormatter = ISO8601DateFormatter()
+    private static let appGroupIdentifier = "group.com.github.joeyg.apollo"
+    private static let spoolDirectoryName = "apollo_events"
 
-    // MARK: - Shared defaults logging
-    /// Update this to your App Group identifier so the extension and app can share data.
-    private let appGroupIdentifier = "group.com.github.joeyg.apollo"
-    private let eventLogsKey = "DeviceActivityEventLogs"
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
 
-    /// Appends a compact log line to shared UserDefaults under `eventLogsKey`.
-    /// Keeps only the most recent 100 entries to avoid unbounded growth.
-    private func appendEventLogLine(_ line: String) {
-        guard let defaults = UserDefaults(suiteName: appGroupIdentifier) else {
+    private static func localDayString(for date: Date) -> String {
+        let calendar = Calendar.current
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    /// Parses cumulative minutes from threshold event names such as "twoMinute_24" or "minute_01_15".
+    private static func parseMinutes(from eventName: String) -> Int {
+        if eventName.hasPrefix("twoMinute_"),
+           let value = Int(eventName.dropFirst("twoMinute_".count)) {
+            return max(0, value)
+        }
+        if eventName.hasPrefix("minute_") {
+            let parts = eventName.split(separator: "_")
+            if parts.count == 3, let hours = Int(parts[1]), let minutes = Int(parts[2]) {
+                return max(0, hours * 60 + minutes)
+            }
+        }
+        let digits = eventName.filter(\.isNumber)
+        return max(0, Int(digits) ?? 0)
+    }
+
+    /// Writes each threshold event as an atomic JSON file inside the App Group container
+    /// to avoid cross-process UserDefaults races and unbounded loss caps.
+    private func writeSpoolEvent(event: DeviceActivityEvent.Name, activity: DeviceActivityName) {
+        guard let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier
+        ) else {
             return
         }
-        var logs = defaults.stringArray(forKey: eventLogsKey) ?? []
-        logs.append(line)
-        if logs.count > 100 { // cap to latest 100
-            logs = Array(logs.suffix(100))
+
+        let spoolDir = containerURL.appendingPathComponent(Self.spoolDirectoryName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+            let now = Date()
+            let id = UUID().uuidString
+            let payload = SpoolEventPayload(
+                id: id,
+                timestamp: Self.isoFormatter.string(from: now),
+                day: Self.localDayString(for: now),
+                segmentKey: activity.rawValue,
+                event: event.rawValue,
+                minutesUsed: Self.parseMinutes(from: event.rawValue)
+            )
+            let data = try JSONEncoder().encode(payload)
+            let epochMs = Int64(now.timeIntervalSince1970 * 1000)
+            let fileURL = spoolDir.appendingPathComponent("\(epochMs)-\(id).json")
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            // Extension has strict memory/CPU limits; fail silently if disk write errors
         }
-        defaults.set(logs, forKey: eventLogsKey)
     }
 
     override func intervalDidStart(for activity: DeviceActivityName) {
         super.intervalDidStart(for: activity)
-        // Handle the start of the interval.
     }
 
     override func intervalDidEnd(for activity: DeviceActivityName) {
         super.intervalDidEnd(for: activity)
-        // Handle the end of the interval.
     }
 
     override func eventDidReachThreshold(_ event: DeviceActivityEvent.Name, activity: DeviceActivityName) {
         super.eventDidReachThreshold(event, activity: activity)
-
-        let timestamp = Self.isoFormatter.string(from: Date())
-        // Compact, single-line log to reduce memory and bridging overhead
-        let line = "\(timestamp)|\(event.rawValue)|\(activity.rawValue)"
-        appendEventLogLine(line)
+        writeSpoolEvent(event: event, activity: activity)
     }
 
     override func intervalWillStartWarning(for activity: DeviceActivityName) {
         super.intervalWillStartWarning(for: activity)
-        // Handle the warning before the interval starts.
     }
 
     override func intervalWillEndWarning(for activity: DeviceActivityName) {
         super.intervalWillEndWarning(for: activity)
-        // Handle the warning before the interval ends.
     }
 
     override func eventWillReachThresholdWarning(_ event: DeviceActivityEvent.Name, activity: DeviceActivityName) {
         super.eventWillReachThresholdWarning(event, activity: activity)
-        // Handle the warning before the event reaches its threshold.
     }
 }

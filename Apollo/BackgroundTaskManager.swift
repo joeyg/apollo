@@ -5,13 +5,17 @@ enum BackgroundTasksConfig {
     static let refreshIdentifier = "com.github.joeyg.apollo.refresh"
 }
 
-final class BackgroundTaskManager {
+final class BackgroundTaskManager: @unchecked Sendable {
     static let shared = BackgroundTaskManager()
     private init() {}
 
     func registerTasks() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: BackgroundTasksConfig.refreshIdentifier, using: nil) { task in
-            self.handleAppRefresh(task: task as! BGAppRefreshTask)
+            guard let appRefreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.handleAppRefresh(task: appRefreshTask)
         }
     }
 
@@ -28,28 +32,15 @@ final class BackgroundTaskManager {
     }
 
     private func handleAppRefresh(task: BGAppRefreshTask) {
-        scheduleAppRefresh() // schedule next
+        scheduleAppRefresh()
 
-        let operation = RefreshOperation()
+        let syncTask = Task { @MainActor in
+            let succeeded = await LogStore.shared.syncPendingEvents()
+            task.setTaskCompleted(success: succeeded)
+        }
 
         task.expirationHandler = {
-            operation.cancel()
+            syncTask.cancel()
         }
-
-        operation.completionBlock = {
-            task.setTaskCompleted(success: !operation.isCancelled)
-        }
-
-        OperationQueue().addOperation(operation)
-    }
-}
-
-/// Simple Operation that loads the latest logs from shared defaults.
-private final class RefreshOperation: Operation {
-    override func main() {
-        if isCancelled { return }
-        // Load logs from shared defaults. We instantiate a temporary LogStore to reuse its logic.
-        let store = LogStore()
-        store.load()
     }
 }

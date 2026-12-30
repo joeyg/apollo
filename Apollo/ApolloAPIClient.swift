@@ -1,0 +1,159 @@
+import Foundation
+import UIKit
+
+enum ApolloAPIError: LocalizedError {
+    case notConfigured
+    case invalidURL
+    case httpError(statusCode: Int, message: String)
+    case deviceAlreadyExists(existingDeviceId: Int?)
+    case invalidResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured:
+            return "Server URL and device token are not configured."
+        case .invalidURL:
+            return "Invalid server URL."
+        case let .httpError(code, message):
+            return "Server returned HTTP \(code): \(message)"
+        case let .deviceAlreadyExists(existingId):
+            if let existingId {
+                return "This device is already registered (ID \(existingId)). Mint a device token in ApolloWeb and enter it manually."
+            }
+            return "This device is already registered. Mint a device token in ApolloWeb and enter it manually."
+        case .invalidResponse:
+            return "Unexpected response from server."
+        }
+    }
+}
+
+struct UsageEventPayload: Encodable {
+    let day: String
+    let timestamp: String
+    let segmentKey: String
+    let minutesUsed: Int
+    let mode: String
+}
+
+struct RegisterDeviceResult {
+    let deviceId: Int
+    let deviceToken: String
+}
+
+struct UsageUploadResult: Decodable {
+    let deviceId: Int
+    let accepted: Int
+}
+
+final class ApolloAPIClient: @unchecked Sendable {
+    static let shared = ApolloAPIClient()
+
+    private let session: URLSession
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: config)
+    }
+
+    /// Registers this iOS device with `POST /api/devices` using a pairing key (`DEVICE_API_KEY` or `ADMIN_API_KEY`)
+    /// and receives a scoped per-device bearer token (`apl_...`).
+    func registerDevice(
+        baseURL: URL,
+        pairingKey: String,
+        name: String,
+        kind: ApolloDeviceKind,
+        platformDeviceId: String,
+        model: String,
+        systemVersion: String
+    ) async throws -> RegisterDeviceResult {
+        let endpoint = baseURL.appendingPathComponent("api/devices")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(pairingKey)", forHTTPHeaderField: "Authorization")
+
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+
+        let body: [String: Any] = [
+            "name": name,
+            "type": kind.rawValue,
+            "platformDeviceId": platformDeviceId,
+            "issueToken": true,
+            "tokenLabel": "\(name) (iOS)",
+            "platformInfo": [
+                "model": model,
+                "systemVersion": systemVersion,
+                "appVersion": appVersion,
+            ],
+        ]
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApolloAPIError.invalidResponse
+        }
+
+        if http.statusCode == 409 {
+            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let existingId = parsed?["existingDeviceId"] as? Int
+            throw ApolloAPIError.deviceAlreadyExists(existingDeviceId: existingId)
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            let message = Self.extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw ApolloAPIError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let deviceId = json["id"] as? Int,
+              let deviceToken = json["deviceToken"] as? String else {
+            throw ApolloAPIError.invalidResponse
+        }
+
+        return RegisterDeviceResult(deviceId: deviceId, deviceToken: deviceToken)
+    }
+
+    /// Uploads a batch of usage segment events to `POST /api/usage/events`.
+    func uploadUsageEvents(
+        baseURL: URL,
+        deviceToken: String,
+        deviceId: Int?,
+        events: [UsageEventPayload]
+    ) async throws -> UsageUploadResult {
+        let endpoint = baseURL.appendingPathComponent("api/usage/events")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
+
+        struct BatchBody: Encodable {
+            let deviceId: Int?
+            let events: [UsageEventPayload]
+        }
+
+        request.httpBody = try JSONEncoder().encode(BatchBody(deviceId: deviceId, events: events))
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApolloAPIError.invalidResponse
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            let message = Self.extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw ApolloAPIError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        return try JSONDecoder().decode(UsageUploadResult.self, from: data)
+    }
+
+    private static func extractErrorMessage(from data: Data) -> String? {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = json["error"] as? String {
+            return error
+        }
+        return String(data: data, encoding: .utf8)
+    }
+}

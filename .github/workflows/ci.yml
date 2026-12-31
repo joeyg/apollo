@@ -6,26 +6,23 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ios-tests:
     name: Build & Run ApolloTests (iOS Simulator)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Select Xcode & boot matching iPhone Simulator
+      - name: Select matching iPhone Simulator & pre-boot
         id: sim
         run: |
-          # Prefer the newest Xcode 26.x installed (matches project CreatedOnToolsVersion=26.0)
-          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE_APP" ]; then
-            echo "Selecting $XCODE_APP"
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          fi
-
           xcodebuild -version
           SDK_VERSION=$(xcrun --sdk iphonesimulator --show-sdk-version)
           echo "iPhoneSimulator SDK version: $SDK_VERSION"

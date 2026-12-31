@@ -43,6 +43,7 @@ struct RegisterDeviceResult {
 struct UsageUploadResult: Decodable {
     let deviceId: Int
     let accepted: Int
+    let policy: DevicePolicy?
 }
 
 /// Preserves `Authorization` across HTTPS apex <-> www redirects (e.g. screentime.dad -> www.screentime.dad),
@@ -181,6 +182,72 @@ final class ApolloAPIClient: @unchecked Sendable {
         }
 
         return try JSONDecoder().decode(UsageUploadResult.self, from: data)
+    }
+
+    /// Polls `GET /api/devices/me/policy` for the latest manual/automatic lock state.
+    func fetchDevicePolicy(
+        baseURL: URL,
+        deviceToken: String,
+        deviceId: Int?
+    ) async throws -> PolicyResponse {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("api/devices/me/policy"),
+            resolvingAgainstBaseURL: false
+        )
+        if let deviceId {
+            components?.queryItems = [URLQueryItem(name: "deviceId", value: String(deviceId))]
+        }
+        guard let endpoint = components?.url else {
+            throw ApolloAPIError.invalidURL
+        }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApolloAPIError.invalidResponse
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            let message = Self.extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw ApolloAPIError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        return try JSONDecoder().decode(PolicyResponse.self, from: data)
+    }
+
+    /// Registers an APNs device token with `POST /api/devices/me/policy` for silent lock wakeups.
+    func registerApnsToken(
+        baseURL: URL,
+        deviceToken: String,
+        deviceId: Int?,
+        apnsDeviceToken: String
+    ) async throws {
+        let endpoint = baseURL.appendingPathComponent("api/devices/me/policy")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
+
+        struct ApnsBody: Encodable {
+            let deviceId: Int?
+            let apnsDeviceToken: String
+        }
+
+        request.httpBody = try JSONEncoder().encode(
+            ApnsBody(deviceId: deviceId, apnsDeviceToken: apnsDeviceToken)
+        )
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApolloAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let message = Self.extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw ApolloAPIError.httpError(statusCode: http.statusCode, message: message)
+        }
     }
 
     private static func extractErrorMessage(from data: Data) -> String? {

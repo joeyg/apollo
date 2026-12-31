@@ -63,6 +63,13 @@ struct ContentView: View {
                     }
 
                     HStack {
+                        Label("Device Lock", systemImage: logStore.isDeviceLocked ? "lock.fill" : "lock.open")
+                        Spacer()
+                        Text(logStore.isDeviceLocked ? (logStore.currentPolicy?.message ?? "Locked") : "Unlocked")
+                            .foregroundStyle(logStore.isDeviceLocked ? .red : .green)
+                    }
+
+                    HStack {
                         Label("Queued Events", systemImage: "tray.full")
                         Spacer()
                         if logStore.isSyncing {

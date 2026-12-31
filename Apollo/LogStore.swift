@@ -111,6 +111,11 @@ final class LogStore: ObservableObject {
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncDate: Date? = nil
     @Published private(set) var lastSyncError: String? = nil
+    @Published private(set) var currentPolicy: DevicePolicy? = ShieldController.shared.currentPolicy
+
+    var isDeviceLocked: Bool {
+        ShieldController.shared.isShieldActive
+    }
 
     private var refreshTask: Task<Void, Never>? = nil
 
@@ -187,6 +192,56 @@ final class LogStore: ObservableObject {
         )
     }
 
+    /// Fetches the latest lock/unlock policy from ApolloWeb and applies it via `ShieldController`.
+    @discardableResult
+    func refreshPolicy() async -> Bool {
+        guard let baseURL = ApolloConfig.shared.baseURL,
+              let deviceToken = ApolloConfig.shared.deviceToken else {
+            ShieldController.shared.recheckCachedPolicy()
+            currentPolicy = ShieldController.shared.currentPolicy
+            return false
+        }
+
+        do {
+            let response = try await ApolloAPIClient.shared.fetchDevicePolicy(
+                baseURL: baseURL,
+                deviceToken: deviceToken,
+                deviceId: ApolloConfig.shared.deviceId
+            )
+            if ApolloConfig.shared.deviceId == nil {
+                ApolloConfig.shared.deviceId = response.deviceId
+            }
+            ShieldController.shared.apply(policy: response.policy)
+            currentPolicy = response.policy
+            return true
+        } catch {
+            ShieldController.shared.recheckCachedPolicy()
+            currentPolicy = ShieldController.shared.currentPolicy
+            return false
+        }
+    }
+
+    /// Uploads a stored APNs device token if one was received before pairing completed.
+    func uploadPendingApnsTokenIfNeeded() async {
+        guard let apnsToken = UserDefaults.standard.string(forKey: "ApolloPendingApnsToken"),
+              !apnsToken.isEmpty,
+              let baseURL = ApolloConfig.shared.baseURL,
+              let deviceToken = ApolloConfig.shared.deviceToken else {
+            return
+        }
+
+        do {
+            try await ApolloAPIClient.shared.registerApnsToken(
+                baseURL: baseURL,
+                deviceToken: deviceToken,
+                deviceId: ApolloConfig.shared.deviceId,
+                apnsDeviceToken: apnsToken
+            )
+        } catch {
+            // Non-fatal; will retry on next launch/sync
+        }
+    }
+
     /// Uploads all pending App Group spool events to ApolloWeb in chunked collapsed batches,
     /// deleting only the specific spool files whose upload succeeded.
     @discardableResult
@@ -197,15 +252,22 @@ final class LogStore: ObservableObject {
         let pendingFiles = readPendingSpoolFiles()
         pendingCount = pendingFiles.count
 
-        guard !pendingFiles.isEmpty else {
-            lastSyncError = nil
+        guard let baseURL = ApolloConfig.shared.baseURL,
+              let deviceToken = ApolloConfig.shared.deviceToken else {
+            ShieldController.shared.recheckCachedPolicy()
+            currentPolicy = ShieldController.shared.currentPolicy
+            if !pendingFiles.isEmpty {
+                lastSyncError = "Pair this device with ApolloWeb to enable syncing."
+                return false
+            }
             return true
         }
 
-        guard let baseURL = ApolloConfig.shared.baseURL,
-              let deviceToken = ApolloConfig.shared.deviceToken else {
-            lastSyncError = "Pair this device with ApolloWeb to enable syncing."
-            return false
+        if pendingFiles.isEmpty {
+            lastSyncError = nil
+            await uploadPendingApnsTokenIfNeeded()
+            _ = await refreshPolicy()
+            return true
         }
 
         isSyncing = true
@@ -213,9 +275,13 @@ final class LogStore: ObservableObject {
         defer { isSyncing = false }
 
         let batch = UsageEventHelpers.collapseSpoolEvents(pendingFiles.map(\.1))
-        guard !batch.isEmpty else { return true }
+        guard !batch.isEmpty else {
+            _ = await refreshPolicy()
+            return true
+        }
 
         do {
+            var latestPolicy: DevicePolicy? = nil
             for start in stride(from: 0, to: batch.count, by: uploadChunkSize) {
                 let end = min(start + uploadChunkSize, batch.count)
                 let slice = Array(batch[start..<end])
@@ -228,7 +294,17 @@ final class LogStore: ObservableObject {
                 if ApolloConfig.shared.deviceId == nil {
                     ApolloConfig.shared.deviceId = result.deviceId
                 }
+                if let policy = result.policy {
+                    latestPolicy = policy
+                }
             }
+
+            if let latestPolicy {
+                ShieldController.shared.apply(policy: latestPolicy)
+                currentPolicy = latestPolicy
+            }
+
+            await uploadPendingApnsTokenIfNeeded()
 
             // Only delete the exact files we just uploaded — any new files written
             // concurrently by the extension remain untouched for the next sync.

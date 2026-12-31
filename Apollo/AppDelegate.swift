@@ -22,6 +22,17 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         return true
     }
 
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hexToken = deviceToken.map { String(format: "%02x", $0) }.joined()
+        UserDefaults.standard.set(hexToken, forKey: "ApolloPendingApnsToken")
+        Task { @MainActor in
+            await LogStore.shared.uploadPendingApnsTokenIfNeeded()
+        }
+    }
+
     // Called for silent push (content-available: 1)
     func application(
         _ application: UIApplication,
@@ -29,12 +40,12 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor in
-            let hadPending = LogStore.shared.pendingCount > 0
-            let succeeded = await LogStore.shared.syncPendingEvents()
-            if !succeeded {
+            let policyUpdated = await LogStore.shared.refreshPolicy()
+            let synced = await LogStore.shared.syncPendingEvents()
+            if !synced && !policyUpdated {
                 completionHandler(.failed)
             } else {
-                completionHandler(hadPending ? .newData : .noData)
+                completionHandler(.newData)
             }
         }
     }

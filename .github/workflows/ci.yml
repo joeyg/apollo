@@ -10,27 +10,58 @@ jobs:
   ios-tests:
     name: Build & Run ApolloTests (iOS Simulator)
     runs-on: macos-15
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Select Xcode & pick available iPhone Simulator
+      - name: Select Xcode & boot matching iPhone Simulator
         id: sim
         run: |
+          # Prefer the newest Xcode 26.x installed (matches project CreatedOnToolsVersion=26.0)
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+
           xcodebuild -version
-          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)['devices']
-          for runtime in sorted(data.keys(), reverse=True):
-              for d in data[runtime]:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      print(d['udid'])
-                      sys.exit(0)
-          sys.exit(1)
+          SDK_VERSION=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          echo "iPhoneSimulator SDK version: $SDK_VERSION"
+
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | SDK_VERSION="$SDK_VERSION" python3 -c "
+          import json, os, sys
+
+          sdk = os.environ['SDK_VERSION']
+          sdk_tag = 'iOS-' + sdk.replace('.', '-')
+          sdk_major = 'iOS-' + sdk.split('.')[0] + '-'
+          devices = json.load(sys.stdin)['devices']
+
+          def pick_from(runtimes):
+              for runtime in runtimes:
+                  for d in devices.get(runtime, []):
+                      if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                          return d['udid'], runtime, d['name']
+              return None
+
+          exact = [r for r in sorted(devices.keys(), reverse=True) if r.endswith('.' + sdk_tag)]
+          same_major = [r for r in sorted(devices.keys(), reverse=True) if ('.' + sdk_major) in r]
+          fallback = [r for r in sorted(devices.keys(), reverse=True) if '.iOS-' in r]
+
+          choice = pick_from(exact) or pick_from(same_major) or pick_from(fallback)
+          if not choice:
+              sys.exit(1)
+          udid, runtime, name = choice
+          print(f'Selected simulator: {name} ({udid}) [{runtime}]', file=sys.stderr)
+          print(udid)
           ")
+
           echo "Using Simulator UDID: $SIM_ID"
           echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
 
       - name: Run ApolloTests
         run: |
@@ -38,7 +69,9 @@ jobs:
             -project Apollo.xcodeproj \
             -scheme Apollo \
             -only-testing:ApolloTests \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }},arch=$(uname -m)" \
+            -parallel-testing-enabled NO \
+            -disable-concurrent-destination-testing \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""

@@ -79,6 +79,43 @@ private final class SameApexRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
+nonisolated enum ApnsEnvironment {
+    static let sandbox = "sandbox"
+    static let production = "production"
+
+    /// Detects whether this build uses Apple's sandbox (Xcode dev) or production (TestFlight / App Store / Ad Hoc)
+    /// APNs gateway by inspecting `embedded.mobileprovision` when present and falling back to build configuration.
+    static var current: String {
+        let profileData = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0) }
+        #if DEBUG
+        let isDebug = true
+        #else
+        let isDebug = false
+        #endif
+        return resolve(fromProvisioningData: profileData, isDebug: isDebug)
+    }
+
+    static func resolve(fromProvisioningData data: Data?, isDebug: Bool) -> String {
+        if let data, let profileText = String(data: data, encoding: .isoLatin1) {
+            if let keyRange = profileText.range(of: "<key>aps-environment</key>"),
+               let startTag = profileText.range(of: "<string>", range: keyRange.upperBound..<profileText.endIndex),
+               let endTag = profileText.range(of: "</string>", range: startTag.upperBound..<profileText.endIndex) {
+                let value = profileText[startTag.upperBound..<endTag.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if value == "development" {
+                    return sandbox
+                }
+                if value == "production" {
+                    return production
+                }
+            }
+        }
+        return isDebug ? sandbox : production
+    }
+}
+
 final class ApolloAPIClient: @unchecked Sendable {
     static let shared = ApolloAPIClient()
 
@@ -223,7 +260,8 @@ final class ApolloAPIClient: @unchecked Sendable {
         baseURL: URL,
         deviceToken: String,
         deviceId: Int?,
-        apnsDeviceToken: String
+        apnsDeviceToken: String,
+        apnsEnvironment: String = ApnsEnvironment.current
     ) async throws {
         let endpoint = baseURL.appendingPathComponent("api/devices/me/policy")
         var request = URLRequest(url: endpoint)
@@ -234,10 +272,15 @@ final class ApolloAPIClient: @unchecked Sendable {
         struct ApnsBody: Encodable {
             let deviceId: Int?
             let apnsDeviceToken: String
+            let apnsEnvironment: String
         }
 
         request.httpBody = try JSONEncoder().encode(
-            ApnsBody(deviceId: deviceId, apnsDeviceToken: apnsDeviceToken)
+            ApnsBody(
+                deviceId: deviceId,
+                apnsDeviceToken: apnsDeviceToken,
+                apnsEnvironment: apnsEnvironment
+            )
         )
 
         let (data, response) = try await session.data(for: request)

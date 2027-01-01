@@ -149,4 +149,34 @@ struct PolicyAndShieldTests {
         #expect(mockStore.shielded == false)
         #expect(mockStore.clearCount == 1)
     }
+
+    @Test func detectsApnsEnvironmentFromProvisioningProfileAndBuildConfig() {
+        let devProfile = """
+        CMSHEADER<plist><dict>
+        <key>Entitlements</key><dict>
+            <key>aps-environment</key>
+            <string>development</string>
+        </dict></dict></plist>
+        """.data(using: .isoLatin1)!
+
+        let prodProfile = """
+        CMSHEADER<plist><dict>
+        <key>Entitlements</key><dict>
+            <key>aps-environment</key>
+            <string>production</string>
+        </dict></dict></plist>
+        """.data(using: .isoLatin1)!
+
+        // Dev provisioning profile always resolves to sandbox even in Release builds
+        #expect(ApnsEnvironment.resolve(fromProvisioningData: devProfile, isDebug: false) == "sandbox")
+        #expect(ApnsEnvironment.resolve(fromProvisioningData: devProfile, isDebug: true) == "sandbox")
+
+        // Ad Hoc / production provisioning profile resolves to production
+        #expect(ApnsEnvironment.resolve(fromProvisioningData: prodProfile, isDebug: false) == "production")
+
+        // TestFlight / App Store builds omit embedded.mobileprovision and run Release -> production
+        #expect(ApnsEnvironment.resolve(fromProvisioningData: nil, isDebug: false) == "production")
+        // Debug without profile (e.g. Simulator) -> sandbox
+        #expect(ApnsEnvironment.resolve(fromProvisioningData: nil, isDebug: true) == "sandbox")
+    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import ManagedSettings
 import Testing
 @testable import Apollo
 
@@ -6,10 +7,17 @@ private final class MockShieldStore: ShieldStoreProtocol {
     var applyCount = 0
     var clearCount = 0
     var shielded = false
+    var lastExemptAppCount = 0
+    var lastExemptWebCount = 0
 
-    func applyAllCategoriesShield() {
+    func applyShield(
+        exemptApplications: Set<ApplicationToken>,
+        exemptWebDomains: Set<WebDomainToken>
+    ) {
         applyCount += 1
         shielded = true
+        lastExemptAppCount = exemptApplications.count
+        lastExemptWebCount = exemptWebDomains.count
     }
 
     func clearAllShields() {
@@ -97,13 +105,17 @@ struct PolicyAndShieldTests {
     }
 
     @MainActor
-    @Test func shieldControllerAppliesAndClearsIdempotently() {
+    @Test func shieldControllerAppliesClearsAndReappliesIdempotently() {
         let mockStore = MockShieldStore()
         let suiteName = "PolicyAndShieldTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let controller = ShieldController(store: mockStore, defaults: defaults)
+        let controller = ShieldController(
+            store: mockStore,
+            defaults: defaults,
+            exemptionsProvider: { ([], []) }
+        )
         let now = DevicePolicy.parseISO("2026-12-31T20:00:00Z")!
 
         let lockedPolicy = DevicePolicy(
@@ -125,6 +137,10 @@ struct PolicyAndShieldTests {
         // Repeated apply is idempotent
         controller.apply(policy: lockedPolicy, now: now)
         #expect(mockStore.applyCount == 1)
+
+        // Reapplying when parent updates Always-Allowed apps refreshes shield immediately
+        controller.reapplyShieldIfActive()
+        #expect(mockStore.applyCount == 2)
 
         // Auto-clears offline once lockedUntil passes
         let afterMidnight = DevicePolicy.parseISO("2027-01-01T08:05:00Z")!

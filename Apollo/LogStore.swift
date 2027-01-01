@@ -10,6 +10,31 @@ struct LogItem: Identifiable, Equatable, Codable {
     let event: String
     let minutesUsed: Int
     var synced: Bool
+    var isExempt: Bool?
+
+    init(
+        id: String,
+        timestamp: Date,
+        day: String,
+        segmentKey: String,
+        event: String,
+        minutesUsed: Int,
+        synced: Bool,
+        isExempt: Bool? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.day = day
+        self.segmentKey = segmentKey
+        self.event = event
+        self.minutesUsed = minutesUsed
+        self.synced = synced
+        self.isExempt = isExempt
+    }
+
+    var isExemptEvent: Bool {
+        isExempt ?? UsageEventHelpers.isExemptEventName(event)
+    }
 }
 
 struct SpoolEventFile: Codable, Equatable {
@@ -19,63 +44,212 @@ struct SpoolEventFile: Codable, Equatable {
     let segmentKey: String
     let event: String
     let minutesUsed: Int
+    let isExempt: Bool?
+
+    init(
+        id: String,
+        timestamp: String,
+        day: String,
+        segmentKey: String,
+        event: String,
+        minutesUsed: Int,
+        isExempt: Bool? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.day = day
+        self.segmentKey = segmentKey
+        self.event = event
+        self.minutesUsed = minutesUsed
+        self.isExempt = isExempt
+    }
+
+    var isExemptEvent: Bool {
+        isExempt ?? UsageEventHelpers.isExemptEventName(event)
+    }
 }
 
 enum UsageEventHelpers {
-    /// Parses cumulative minutes from threshold event names like "twoMinute_24" or "minute_01_15".
+    static func isExemptEventName(_ eventName: String) -> Bool {
+        eventName.hasPrefix("exempt_")
+    }
+
+    /// Parses cumulative minutes from threshold event names such as
+    /// "twoMinute_24", "exempt_twoMinute_24", or "minute_01_15".
     static func parseMinutes(from eventName: String) -> Int {
-        if eventName.hasPrefix("twoMinute_"),
-           let value = Int(eventName.dropFirst("twoMinute_".count)) {
+        let normalized = eventName.hasPrefix("exempt_")
+            ? String(eventName.dropFirst("exempt_".count))
+            : eventName
+
+        if normalized.hasPrefix("twoMinute_"),
+           let value = Int(normalized.dropFirst("twoMinute_".count)) {
             return max(0, value)
         }
-        if eventName.hasPrefix("minute_") {
-            let parts = eventName.split(separator: "_")
+        if normalized.hasPrefix("minute_") {
+            let parts = normalized.split(separator: "_")
             if parts.count == 3, let hours = Int(parts[1]), let minutes = Int(parts[2]) {
                 return max(0, hours * 60 + minutes)
             }
         }
-        let digits = eventName.filter(\.isNumber)
+        let digits = normalized.filter(\.isNumber)
         return max(0, Int(digits) ?? 0)
     }
 
-    /// Collapses multiple threshold events within the same `(day, segmentKey)` to their max `minutesUsed`.
+    /// Collapses multiple threshold events within the same `(day, segmentKey)`, subtracting
+    /// any exempt-app minutes from total minutes in that window (`max(0, total - exempt)`).
     static func collapseSpoolEvents(_ events: [SpoolEventFile]) -> [UsageEventPayload] {
-        var collapsed: [String: UsageEventPayload] = [:]
+        struct WindowAcc {
+            var day: String
+            var segmentKey: String
+            var latestTimestamp: String
+            var maxTotal: Int
+            var maxExempt: Int
+            var hasExempt: Bool
+        }
+
+        var grouped: [String: WindowAcc] = [:]
         for file in events {
             let key = "\(file.day)::\(file.segmentKey)"
-            if let existing = collapsed[key] {
-                if file.minutesUsed >= existing.minutesUsed {
-                    collapsed[key] = UsageEventPayload(
-                        day: file.day,
-                        timestamp: file.timestamp,
-                        segmentKey: file.segmentKey,
-                        minutesUsed: file.minutesUsed,
-                        mode: "max"
-                    )
-                }
-            } else {
-                collapsed[key] = UsageEventPayload(
-                    day: file.day,
-                    timestamp: file.timestamp,
-                    segmentKey: file.segmentKey,
-                    minutesUsed: file.minutesUsed,
-                    mode: "max"
-                )
+            var acc = grouped[key] ?? WindowAcc(
+                day: file.day,
+                segmentKey: file.segmentKey,
+                latestTimestamp: file.timestamp,
+                maxTotal: 0,
+                maxExempt: 0,
+                hasExempt: false
+            )
+            if file.timestamp > acc.latestTimestamp {
+                acc.latestTimestamp = file.timestamp
             }
+            if file.isExemptEvent {
+                acc.maxExempt = max(acc.maxExempt, file.minutesUsed)
+                acc.hasExempt = true
+            } else {
+                acc.maxTotal = max(acc.maxTotal, file.minutesUsed)
+            }
+            grouped[key] = acc
         }
-        return collapsed.values.sorted {
+
+        return grouped.values.map { acc in
+            let netMinutes = max(0, acc.maxTotal - acc.maxExempt)
+            return UsageEventPayload(
+                day: acc.day,
+                timestamp: acc.latestTimestamp,
+                segmentKey: acc.segmentKey,
+                minutesUsed: netMinutes,
+                mode: acc.hasExempt ? "set" : "max"
+            )
+        }.sorted {
             if $0.day != $1.day { return $0.day < $1.day }
             return $0.segmentKey < $1.segmentKey
         }
     }
 
-    /// Sums the maximum minutes per `segmentKey` for a given `day` (`yyyy-MM-dd`).
-    static func totalMinutes(forDay day: String, in items: [LogItem]) -> Int {
-        var maxBySegment: [String: Int] = [:]
-        for item in items where item.day == day {
-            maxBySegment[item.segmentKey] = max(maxBySegment[item.segmentKey] ?? 0, item.minutesUsed)
+    /// Builds exact `mode: "set"` payloads for each touched `(day, segmentKey)` using the full
+    /// persisted history so late-arriving exempt thresholds accurately subtract from earlier totals.
+    static func buildCountablePayloads(
+        forTouchedEvents pending: [SpoolEventFile],
+        history: [LogItem],
+        isoFormatter: (Date) -> String
+    ) -> [UsageEventPayload] {
+        var latestTsByKey: [String: String] = [:]
+        var touchedMeta: [String: (day: String, segmentKey: String)] = [:]
+
+        for file in pending {
+            let key = "\(file.day)::\(file.segmentKey)"
+            touchedMeta[key] = (file.day, file.segmentKey)
+            if let existing = latestTsByKey[key] {
+                if file.timestamp > existing {
+                    latestTsByKey[key] = file.timestamp
+                }
+            } else {
+                latestTsByKey[key] = file.timestamp
+            }
         }
-        return min(1440, maxBySegment.values.reduce(0, +))
+
+        var maxTotalByKey: [String: Int] = [:]
+        var maxExemptByKey: [String: Int] = [:]
+        var latestDateByKey: [String: Date] = [:]
+
+        for item in history {
+            let key = "\(item.day)::\(item.segmentKey)"
+            guard touchedMeta[key] != nil else { continue }
+            if item.isExemptEvent {
+                maxExemptByKey[key] = max(maxExemptByKey[key] ?? 0, item.minutesUsed)
+            } else {
+                maxTotalByKey[key] = max(maxTotalByKey[key] ?? 0, item.minutesUsed)
+            }
+            if let prev = latestDateByKey[key] {
+                if item.timestamp > prev { latestDateByKey[key] = item.timestamp }
+            } else {
+                latestDateByKey[key] = item.timestamp
+            }
+        }
+
+        // Also incorporate pending files directly in case history was capped or cleared
+        for file in pending {
+            let key = "\(file.day)::\(file.segmentKey)"
+            if file.isExemptEvent {
+                maxExemptByKey[key] = max(maxExemptByKey[key] ?? 0, file.minutesUsed)
+            } else {
+                maxTotalByKey[key] = max(maxTotalByKey[key] ?? 0, file.minutesUsed)
+            }
+        }
+
+        return touchedMeta.map { key, meta in
+            let total = maxTotalByKey[key] ?? 0
+            let exempt = maxExemptByKey[key] ?? 0
+            let countable = max(0, total - exempt)
+            let ts = latestTsByKey[key] ?? isoFormatter(latestDateByKey[key] ?? Date())
+            return UsageEventPayload(
+                day: meta.day,
+                timestamp: ts,
+                segmentKey: meta.segmentKey,
+                minutesUsed: countable,
+                mode: "set"
+            )
+        }.sorted {
+            if $0.day != $1.day { return $0.day < $1.day }
+            return $0.segmentKey < $1.segmentKey
+        }
+    }
+
+    /// Sums net countable minutes (`max(0, maxTotal - maxExempt)`) per `segmentKey` for a given `day`.
+    static func totalMinutes(forDay day: String, in items: [LogItem]) -> Int {
+        var maxTotalBySegment: [String: Int] = [:]
+        var maxExemptBySegment: [String: Int] = [:]
+        for item in items where item.day == day {
+            if item.isExemptEvent {
+                maxExemptBySegment[item.segmentKey] = max(
+                    maxExemptBySegment[item.segmentKey] ?? 0,
+                    item.minutesUsed
+                )
+            } else {
+                maxTotalBySegment[item.segmentKey] = max(
+                    maxTotalBySegment[item.segmentKey] ?? 0,
+                    item.minutesUsed
+                )
+            }
+        }
+        let segments = Set(maxTotalBySegment.keys).union(maxExemptBySegment.keys)
+        let sum = segments.reduce(0) { acc, seg in
+            let total = maxTotalBySegment[seg] ?? 0
+            let exempt = maxExemptBySegment[seg] ?? 0
+            return acc + max(0, total - exempt)
+        }
+        return min(1440, sum)
+    }
+
+    /// Sums exempt (Always-Allowed) minutes per `segmentKey` for a given `day`.
+    static func totalExemptMinutes(forDay day: String, in items: [LogItem]) -> Int {
+        var maxExemptBySegment: [String: Int] = [:]
+        for item in items where item.day == day && item.isExemptEvent {
+            maxExemptBySegment[item.segmentKey] = max(
+                maxExemptBySegment[item.segmentKey] ?? 0,
+                item.minutesUsed
+            )
+        }
+        return min(1440, maxExemptBySegment.values.reduce(0, +))
     }
 
     static func localDayString(for date: Date, calendar: Calendar = .current) -> String {
@@ -108,6 +282,7 @@ final class LogStore: ObservableObject {
     @Published private(set) var items: [LogItem] = []
     @Published private(set) var pendingCount: Int = 0
     @Published private(set) var todayMinutes: Int = 0
+    @Published private(set) var todayExemptMinutes: Int = 0
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var lastSyncDate: Date? = nil
     @Published private(set) var lastSyncError: String? = nil
@@ -173,7 +348,8 @@ final class LogStore: ObservableObject {
                         segmentKey: payload.segmentKey,
                         event: payload.event,
                         minutesUsed: payload.minutesUsed,
-                        synced: false
+                        synced: false,
+                        isExempt: payload.isExemptEvent
                     )
                 )
             }
@@ -186,10 +362,9 @@ final class LogStore: ObservableObject {
 
         saveHistory(history)
         self.items = history
-        self.todayMinutes = UsageEventHelpers.totalMinutes(
-            forDay: UsageEventHelpers.localDayString(for: Date()),
-            in: history
-        )
+        let today = UsageEventHelpers.localDayString(for: Date())
+        self.todayMinutes = UsageEventHelpers.totalMinutes(forDay: today, in: history)
+        self.todayExemptMinutes = UsageEventHelpers.totalExemptMinutes(forDay: today, in: history)
     }
 
     /// Fetches the latest lock/unlock policy from ApolloWeb and applies it via `ShieldController`.
@@ -274,7 +449,11 @@ final class LogStore: ObservableObject {
         lastSyncError = nil
         defer { isSyncing = false }
 
-        let batch = UsageEventHelpers.collapseSpoolEvents(pendingFiles.map(\.1))
+        let batch = UsageEventHelpers.buildCountablePayloads(
+            forTouchedEvents: pendingFiles.map(\.1),
+            history: self.items,
+            isoFormatter: { Self.isoWithFractional.string(from: $0) }
+        )
         guard !batch.isEmpty else {
             _ = await refreshPolicy()
             return true
@@ -324,10 +503,9 @@ final class LogStore: ObservableObject {
             saveHistory(history)
             self.items = history
             self.pendingCount = readPendingSpoolFiles().count
-            self.todayMinutes = UsageEventHelpers.totalMinutes(
-                forDay: UsageEventHelpers.localDayString(for: Date()),
-                in: history
-            )
+            let today = UsageEventHelpers.localDayString(for: Date())
+            self.todayMinutes = UsageEventHelpers.totalMinutes(forDay: today, in: history)
+            self.todayExemptMinutes = UsageEventHelpers.totalExemptMinutes(forDay: today, in: history)
             return true
         } catch {
             lastSyncError = error.localizedDescription
@@ -365,6 +543,7 @@ final class LogStore: ObservableObject {
         }
         self.items = []
         self.todayMinutes = 0
+        self.todayExemptMinutes = 0
         load()
     }
 

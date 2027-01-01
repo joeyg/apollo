@@ -13,6 +13,7 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject var logStore: LogStore
     @ObservedObject private var config = ApolloConfig.shared
+    @ObservedObject private var alwaysAllowed = AlwaysAllowedStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var isRequestingAuth = false
@@ -21,6 +22,7 @@ struct ContentView: View {
     @State private var monitoringEnabled: Bool = DeviceActivityScheduler.isMonitoringEnabled
     @State private var statusBanner: String? = nil
     @State private var showingSetupSheet = false
+    @State private var showingAlwaysAllowedSheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -59,6 +61,22 @@ struct ContentView: View {
                         Label("Recorded Today", systemImage: "hourglass")
                         Spacer()
                         Text(Self.formatDuration(logStore.todayMinutes))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if logStore.todayExemptMinutes > 0 {
+                        HStack {
+                            Label("Exempt Today", systemImage: "music.note")
+                            Spacer()
+                            Text(Self.formatDuration(logStore.todayExemptMinutes))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        Label("Always Allowed", systemImage: "app.badge.checkmark")
+                        Spacer()
+                        Text(alwaysAllowed.summaryText)
                             .foregroundStyle(.secondary)
                     }
 
@@ -137,7 +155,9 @@ struct ContentView: View {
                             statusBanner = "Stopped monitoring."
                         } else {
                             do {
-                                try DeviceActivityScheduler.startFullDayMonitoring()
+                                try DeviceActivityScheduler.startFullDayMonitoring(
+                                    exemptSelection: alwaysAllowed.selection
+                                )
                                 refreshSystemState()
                                 statusBanner = "Started repeating 24-hour monitoring (12 two-hour windows)."
                             } catch {
@@ -149,6 +169,12 @@ struct ContentView: View {
                             monitoringEnabled ? "Stop Monitoring" : "Start 24h Monitoring",
                             systemImage: monitoringEnabled ? "stop.circle" : "play.circle"
                         )
+                    }
+
+                    Button {
+                        showingAlwaysAllowedSheet = true
+                    } label: {
+                        Label("Always-Allowed Apps", systemImage: "app.badge.checkmark")
                     }
 
                     Button {
@@ -190,8 +216,19 @@ struct ContentView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(item.segmentKey) — \(item.minutesUsed)m")
-                                            .font(.subheadline.weight(.medium))
+                                        HStack(spacing: 6) {
+                                            Text("\(item.segmentKey) — \(item.minutesUsed)m")
+                                                .font(.subheadline.weight(.medium))
+                                            if item.isExemptEvent {
+                                                Text("Exempt")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.15))
+                                                    .foregroundStyle(.green)
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
                                         Text(item.timestamp, format: Date.FormatStyle(date: .abbreviated, time: .standard))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -246,6 +283,11 @@ struct ContentView: View {
             .sheet(isPresented: $showingSetupSheet) {
                 ServerSetupView()
                     .environmentObject(logStore)
+            }
+            .sheet(isPresented: $showingAlwaysAllowedSheet) {
+                AlwaysAllowedSheet {
+                    refreshSystemState()
+                }
             }
         } detail: {
             Text("Select an activity event")

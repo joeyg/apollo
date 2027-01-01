@@ -15,6 +15,7 @@ private struct SpoolEventPayload: Codable {
     let segmentKey: String
     let event: String
     let minutesUsed: Int
+    let isExempt: Bool?
 }
 
 // Make sure your class name matches NSExtensionPrincipalClass in Info.plist.
@@ -37,19 +38,28 @@ class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         return String(format: "%04d-%02d-%02d", year, month, day)
     }
 
-    /// Parses cumulative minutes from threshold event names such as "twoMinute_24" or "minute_01_15".
+    private static func isExemptEventName(_ eventName: String) -> Bool {
+        eventName.hasPrefix("exempt_")
+    }
+
+    /// Parses cumulative minutes from threshold event names such as
+    /// "twoMinute_24", "exempt_twoMinute_24", or "minute_01_15".
     private static func parseMinutes(from eventName: String) -> Int {
-        if eventName.hasPrefix("twoMinute_"),
-           let value = Int(eventName.dropFirst("twoMinute_".count)) {
+        let normalized = eventName.hasPrefix("exempt_")
+            ? String(eventName.dropFirst("exempt_".count))
+            : eventName
+
+        if normalized.hasPrefix("twoMinute_"),
+           let value = Int(normalized.dropFirst("twoMinute_".count)) {
             return max(0, value)
         }
-        if eventName.hasPrefix("minute_") {
-            let parts = eventName.split(separator: "_")
+        if normalized.hasPrefix("minute_") {
+            let parts = normalized.split(separator: "_")
             if parts.count == 3, let hours = Int(parts[1]), let minutes = Int(parts[2]) {
                 return max(0, hours * 60 + minutes)
             }
         }
-        let digits = eventName.filter(\.isNumber)
+        let digits = normalized.filter(\.isNumber)
         return max(0, Int(digits) ?? 0)
     }
 
@@ -73,7 +83,8 @@ class DeviceActivityMonitorExtension: DeviceActivityMonitor {
                 day: Self.localDayString(for: now),
                 segmentKey: activity.rawValue,
                 event: event.rawValue,
-                minutesUsed: Self.parseMinutes(from: event.rawValue)
+                minutesUsed: Self.parseMinutes(from: event.rawValue),
+                isExempt: Self.isExemptEventName(event.rawValue)
             )
             let data = try JSONEncoder().encode(payload)
             let epochMs = Int64(now.timeIntervalSince1970 * 1000)

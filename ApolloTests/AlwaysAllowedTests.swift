@@ -63,4 +63,28 @@ struct AlwaysAllowedTests {
         #expect(h1 == h2)
         #expect(h1 != h3)
     }
+
+    @Test func formatsAndSummarizesDailyWindowsCleanly() {
+        #expect(UsageWindowFormatter.parseSegmentLabel("twoHourSegment_00_02").label == "12 AM – 2 AM")
+        #expect(UsageWindowFormatter.parseSegmentLabel("twoHourSegment_14_16").label == "2 PM – 4 PM")
+
+        let now = Date()
+        let items = [
+            LogItem(id: "1", timestamp: now, day: "2027-01-01", segmentKey: "twoHourSegment_08_10", event: "twoMinute_14", minutesUsed: 14, synced: true, isExempt: false),
+            LogItem(id: "2", timestamp: now, day: "2027-01-01", segmentKey: "twoHourSegment_08_10", event: "exempt_twoMinute_06", minutesUsed: 6, synced: true, isExempt: true),
+            LogItem(id: "3", timestamp: now, day: "2027-01-01", segmentKey: "twoHourSegment_10_12", event: "twoMinute_04", minutesUsed: 4, synced: false, isExempt: false),
+        ]
+
+        let summaries = UsageWindowFormatter.summarizeDay("2027-01-01", in: items)
+        #expect(summaries.count == 2)
+        // Newest window first
+        #expect(summaries[0].label == "10 AM – 12 PM")
+        #expect(summaries[0].countableMinutes == 4)
+        #expect(summaries[0].allSynced == false)
+
+        #expect(summaries[1].label == "8 AM – 10 AM")
+        #expect(summaries[1].countableMinutes == 8)
+        #expect(summaries[1].exemptMinutes == 6)
+        #expect(summaries[1].allSynced == true)
+    }
 }
